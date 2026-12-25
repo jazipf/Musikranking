@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#121214">
+<meta name="description" content="Musikalben Song für Song bewerten">
+<title>Albumranking</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="view"></main>
+<nav id="nav">
+  <a href="#/">Rangliste</a>
+  <a href="#/suche">Suche</a>
+</nav>
+<section id="pad" aria-label="Song bewerten" hidden></section>
+
+<dialog id="story" aria-label="Story erstellen">
+  <div class="seg" id="storyMode">
+    <button type="button" data-mode="all">Alle Songs</button>
+    <button type="button" data-mode="top">Nur Top 5</button>
+  </div>
+  <div id="storyPreview"><img id="storyImg" alt="Vorschau der Story" hidden><p id="storyMsg"></p></div>
+  <div class="actions">
+    <button type="button" id="storyClose">Schließen</button>
+    <button type="button" id="storySave">Speichern</button>
+    <button type="button" id="storyShare" class="primary">Teilen</button>
+  </div>
+</dialog>
+
+<div id="toast" role="status" hidden></div>
+<input type="file" id="importFile" accept=".json,application/json" hidden>
+<script src="story.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
