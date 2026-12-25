@@ -3,7 +3,7 @@ const $ = s => document.querySelector(s);
 const view = $('#view'), pad = $('#pad');
 const COVER_CACHE = 'albumranking-covers';
 const albums = new Map(); // gespeicherte Alben, id -> Album
-const ui = { mode: 'albums', artist: '', query: '', results: null };
+const ui = { mode: 'albums', artist: '', query: '', searchMode: 'albums', results: null };
 let renderId = 0;
 
 /* ---------- Hilfen ---------- */
@@ -120,6 +120,56 @@ async function loadAlbum(id) {
     .map(t => ({ id: t.trackId, disc: t.discNumber, n: t.trackNumber, name: t.trackName, artist: t.artistName, rating: null, excluded: false }));
   return a;
 }
+/* Die iTunes-Albumsuche lässt viele als "explicit" markierte Alben weg. Deshalb kommen
+   Treffer der Songsuche und die komplette Albumliste passender Künstler dazu. */
+const words = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f'’]/g, '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+async function searchAlbums(q) {
+  const query = words(q);
+  const hit = (list, w) => list.some(x => x.startsWith(w));
+  const inQuery = name => { const n = words(name); return n.length > 0 && n.every(w => query.some(x => w.startsWith(x))); };
+  const found = await Promise.allSettled([
+    itunes('search', { term: q, media: 'music', entity: 'album', limit: 50 }),
+    itunes('search', { term: q, media: 'music', entity: 'song', limit: 200 }),
+  ]);
+  if (found.every(r => r.status === 'rejected')) throw found[0].reason;
+  const [byAlbum, bySong] = found.map(r => r.value || []);
+
+  const artists = new Map();
+  for (const r of [...byAlbum, ...bySong]) if (r.artistId && inQuery(r.artistName)) artists.set(r.artistId, (artists.get(r.artistId) || 0) + 1);
+  const top = [...artists].sort((a, b) => b[1] - a[1])[0];
+  const byArtist = top ? await itunes('lookup', { id: top[0], entity: 'album', limit: 200 }).catch(() => []) : [];
+
+  const all = new Map();
+  for (const r of [...byAlbum, ...byArtist, ...bySong]) {
+    if (!r.collectionId || !r.collectionName || all.has(r.collectionId)) continue;
+    const a = toAlbum(r);
+    if (r.wrapperType === 'track') a.artist = r.collectionArtistName || r.artistName;
+    a.cleaned = r.collectionExplicitness === 'cleaned';
+    const title = words(a.title.replace(/ - (Single|EP)$/, '')), artist = words(a.artist);
+    const rest = query.filter(w => !hit(artist, w));
+    a.score = 10 * query.filter(w => hit(title, w) || hit(artist, w)).length / (query.length || 1)
+      + (rest.length && rest.join(' ') === title.join(' ') ? 3 : 0)
+      + (inQuery(a.artist) ? 2 : 0)
+      + (a.count > 3 ? 1 : 0);
+    all.set(a.id, a);
+  }
+  // Zensierte Fassung weglassen, wenn es das Original gibt
+  const key = a => words(`${a.artist} ${a.title}`).join(' ');
+  const originals = new Set([...all.values()].filter(a => !a.cleaned).map(key));
+  return [...all.values()].filter(a => !a.cleaned || !originals.has(key(a))).sort((a, b) => b.score - a.score).slice(0, 80);
+}
+async function searchSongs(q) {
+  const res = (await itunes('search', { term: q, media: 'music', entity: 'song', limit: 100 }))
+    .filter(r => r.kind === 'song' && r.collectionId);
+  // Gleicher Song auf gleichem Album nur einmal, das Original vor der zensierten Fassung
+  const seen = new Map();
+  for (const r of res) {
+    const key = words(`${r.artistName} ${r.trackName} ${r.collectionName}`).join(' ');
+    const old = seen.get(key);
+    if (!old || (old.trackExplicitness === 'cleaned' && r.trackExplicitness !== 'cleaned')) seen.set(key, r);
+  }
+  return [...seen.values()].map(r => ({ id: r.trackId, name: r.trackName, artist: r.artistName, album: toAlbum(r) }));
+}
 const errorText = () => navigator.onLine
   ? 'iTunes antwortet gerade nicht. Warte kurz und versuch es noch einmal.'
   : 'Du bist offline. Bereits bewertete Alben findest du in der Rangliste.';
@@ -185,16 +235,16 @@ function showRanking() {
 /* ---------- Suche ---------- */
 let searchTimer, searchId = 0;
 function showSearch() {
-  const results = h('div');
+  const results = h('div'), songs = ui.searchMode === 'songs';
   const run = async () => {
     clearTimeout(searchTimer);
     const q = ui.query.trim(), id = ++searchId;
     if (q.length < 2) { ui.results = null; results.replaceChildren(); return; }
     results.replaceChildren(h('p', { class: 'empty' }, 'Suche läuft …'));
     try {
-      const res = await itunes('search', { term: q, media: 'music', entity: 'album', limit: 40 });
+      const res = await (songs ? searchSongs(q) : searchAlbums(q));
       if (id !== searchId) return;
-      ui.results = res.filter(r => r.collectionId).map(toAlbum);
+      ui.results = res;
       draw();
     } catch {
       if (id === searchId) results.replaceChildren(h('p', { class: 'empty' }, errorText()));
@@ -202,23 +252,37 @@ function showSearch() {
   };
   const draw = () => results.replaceChildren(ui.results.length
     ? h('ul', { class: 'list' }, ui.results.map(a => {
+      if (songs) {
+        const t = albums.get(a.album.id)?.tracks.find(x => x.id === a.id);
+        return h('li', {}, h('a', { class: 'row', href: `#/album/${a.album.id}/${a.id}` }, cover(a.album),
+          h('span', { class: 'txt' }, h('b', {}, a.name), h('span', {}, `${a.artist} · ${a.album.title}`)),
+          t && t.rating != null && !t.excluded && valueEl(t.rating)));
+      }
       const saved = albums.get(a.id);
-      const songs = a.count === 1 ? '1 Song' : `${a.count} Songs`;
-      return albumRow(a, null, saved && valueEl(albumValue(saved)), [a.artist, a.year, songs].filter(Boolean).join(' · '));
+      const count = a.count === 1 ? '1 Song' : `${a.count} Songs`;
+      return albumRow(a, null, saved && valueEl(albumValue(saved)), [a.artist, a.year, count].filter(Boolean).join(' · '));
     }))
     : h('p', { class: 'empty' }, 'Nichts gefunden. Prüfe die Schreibweise oder suche nur nach dem Künstler.'));
   const input = h('input', {
-    type: 'search', placeholder: 'Album oder Künstler', 'aria-label': 'Album oder Künstler', value: ui.query,
+    type: 'search', placeholder: songs ? 'Song oder Künstler' : 'Album oder Künstler', 'aria-label': songs ? 'Song oder Künstler' : 'Album oder Künstler', value: ui.query,
     enterkeyhint: 'search', autocomplete: 'off',
-    oninput: e => { ui.query = e.target.value; searchId++; clearTimeout(searchTimer); searchTimer = setTimeout(run, 500); },
+    oninput: e => { ui.query = e.target.value; searchId++; clearTimeout(searchTimer); searchTimer = setTimeout(run, 700); },
     onkeydown: e => { if (e.key === 'Enter') { run(); input.blur(); } },
   });
-  view.replaceChildren(h('h1', {}, 'Suche'), input, results);
+  const modes = segment([['albums', 'Alben'], ['songs', 'Songs']], ui.searchMode, m => {
+    if (m === ui.searchMode) return;
+    clearTimeout(searchTimer);
+    searchId++;
+    ui.searchMode = m;
+    ui.results = null;
+    showSearch();
+  });
+  view.replaceChildren(h('h1', {}, 'Suche'), input, modes, results);
   if (ui.results) draw(); else { input.focus(); if (ui.query) run(); }
 }
 
 /* ---------- Album ---------- */
-async function showAlbum(id) {
+async function showAlbum(id, songId) {
   const token = renderId;
   view.replaceChildren(h('p', { class: 'empty' }, 'Album wird geladen …'));
   let a;
@@ -339,7 +403,8 @@ async function showAlbum(id) {
   refresh();
   if (!a.tracks.length) view.append(h('p', { class: 'empty' }, 'Für dieses Album liefert iTunes keine Titelliste.'));
   // Direkt beim ersten offenen Song weitermachen
-  const first = a.tracks.findIndex(isOpen);
+  const wanted = a.tracks.findIndex(t => t.id === songId); // aus der Songsuche geöffnet
+  const first = wanted >= 0 ? wanted : a.tracks.findIndex(isOpen);
   if (first >= 0) select(first);
 }
 
@@ -467,7 +532,7 @@ function route() {
   pad.hidden = true;
   document.body.classList.remove('rating');
   if ($('#story').open) $('#story').close();
-  const album = path.match(/^\/album\/(\d+)$/);
+  const album = path.match(/^\/album\/(\d+)(?:\/(\d+))?$/);
   const page = album ? 'album' : path === '/suche' ? 'suche' : 'rang';
   $('#nav').hidden = page === 'album';
   document.querySelectorAll('#nav a').forEach(l => {
@@ -475,7 +540,7 @@ function route() {
   });
   if (current && current !== path) cameFromApp = true;
   current = path;
-  if (album) { scrollTo(0, 0); showAlbum(Number(album[1])); }
+  if (album) { scrollTo(0, 0); showAlbum(Number(album[1]), Number(album[2])); }
   else {
     if (page === 'suche') showSearch(); else showRanking();
     scrollTo(0, scrollPos[path] || 0);

@@ -1,6 +1,6 @@
 'use strict';
 /* Bei Änderungen an der App die Nummer erhöhen. */
-const SHELL = 'albumranking-shell-2';
+const SHELL = 'albumranking-shell-4';
 const COVERS = 'albumranking-covers';
 const FILES = ['./', 'index.html', 'style.css', 'story.js', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 
